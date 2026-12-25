@@ -44,10 +44,6 @@ pub mod wmf {
         borrow::Cow,
         cell::Cell,
         mem::{ManuallyDrop, MaybeUninit},
-        sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        },
     };
     use windows::Win32::Media::DirectShow::{CameraControl_Flags_Auto, CameraControl_Flags_Manual};
     use windows::Win32::Media::MediaFoundation::{
@@ -76,11 +72,16 @@ pub mod wmf {
                     MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_READWRITE_DISABLE_CONVERTERS,
                 },
             },
-            System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT},
+            System::Com::{CoInitializeEx, CoTaskMemFree, COINIT},
         },
     };
 
-    static INITIALIZED: Lazy<Arc<AtomicBool>> = Lazy::new(|| Arc::new(AtomicBool::new(false)));
+    std::thread_local! {
+        static COM_INITIALIZED: Cell<bool> = const { Cell::new(false) };
+    }
+    static MF_STARTUP: Lazy<Result<(), String>> = Lazy::new(|| unsafe {
+        MFStartup(MF_API_VERSION, MFSTARTUP_NOSOCKET).map_err(|why| why.to_string())
+    });
 
     // See: https://stackoverflow.com/questions/80160/what-does-coinit-speed-over-memory-do
     const CO_INIT_APARTMENT_THREADED: COINIT = COINIT(0x2);
@@ -184,43 +185,32 @@ pub mod wmf {
     }
 
     pub fn initialize_mf() -> Result<(), NokhwaError> {
-        if !(INITIALIZED.load(Ordering::SeqCst)) {
-            if let Err(why) = unsafe {
-                CoInitializeEx(None, CO_INIT_APARTMENT_THREADED | CO_INIT_DISABLE_OLE1DDE)
-            } {
-                return Err(NokhwaError::InitializeError {
-                    backend: ApiBackend::MediaFoundation,
-                    error: why.to_string(),
-                });
-            }
-
-            if let Err(why) = unsafe { MFStartup(MF_API_VERSION, MFSTARTUP_NOSOCKET) } {
-                unsafe {
-                    CoUninitialize();
-                }
-                return Err(NokhwaError::InitializeError {
-                    backend: ApiBackend::MediaFoundation,
-                    error: why.to_string(),
-                });
-            }
-            INITIALIZED.store(true, Ordering::SeqCst);
+        if let Err(why) = MF_STARTUP.as_ref() {
+            return Err(NokhwaError::InitializeError {
+                backend: ApiBackend::MediaFoundation,
+                error: why.clone(),
+            });
         }
-        Ok(())
-    }
-
-    pub fn de_initialize_mf() -> Result<(), NokhwaError> {
-        if INITIALIZED.load(Ordering::SeqCst) {
-            unsafe {
-                if let Err(why) = MFShutdown() {
-                    return Err(NokhwaError::ShutdownError {
+        COM_INITIALIZED.with(|initialized| {
+            if !initialized.get() {
+                if let Err(why) = unsafe {
+                    CoInitializeEx(None, CO_INIT_APARTMENT_THREADED | CO_INIT_DISABLE_OLE1DDE)
+                } {
+                    return Err(NokhwaError::InitializeError {
                         backend: ApiBackend::MediaFoundation,
                         error: why.to_string(),
                     });
                 }
-                CoUninitialize();
-                INITIALIZED.store(false, Ordering::SeqCst);
+                initialized.set(true);
             }
-        }
+            Ok(())
+        })
+    }
+
+    pub fn de_initialize_mf() -> Result<(), NokhwaError> {
+        // Media Foundation and COM stay initialized for the whole process.
+        // MFShutdown/CoUninitialize are unsafe here because source readers and
+        // Frame Server callbacks may still be completing on worker threads.
         Ok(())
     }
 
