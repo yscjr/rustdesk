@@ -2,6 +2,14 @@ name: Build Windows camera fix
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - fix/nokhwa-mf-shutdown
+    paths:
+      - ".github/workflows/windows-camera-fix.yml"
+      - "Cargo.lock"
+      - "libs/scrap/Cargo.toml"
+      - "libs/nokhwa/**"
 
 permissions:
   contents: read
